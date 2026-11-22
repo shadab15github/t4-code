@@ -1,0 +1,12 @@
+{
+  "name": "t4-code-monorepo",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.14.0",
+  "scripts": {
+    "t4": "pnpm --filter t4-code start",
+    "build": "pnpm --filter t4-code build",
+    "typecheck": "pnpm --filter t4-code typecheck",
+    "vendor": "bun scripts/vendor-t3.ts"
+  }
+}
