@@ -1,6 +1,9 @@
-/** A filterable list: type to filter, arrows to move, Enter to pick, Esc to cancel. */
-import { Box, Text, useInput } from "ink";
-import React, { useMemo, useState } from "react";
+/** Keyboard list shared by chat, session, model, and approval pickers. */
+import { Box, useStdout, useInput } from "ink";
+import { Text, usePalette, type Tone } from "./theme.tsx";
+import { mouseWheel } from "./mouse.ts";
+import { PulseText } from "./PulseText.tsx";
+import React, { useState } from "react";
 
 export interface PickerOption<T> {
   readonly label: string;
@@ -11,98 +14,91 @@ export interface PickerOption<T> {
 
 export interface PickerProps<T> {
   readonly title: string;
+  readonly emptyLabel?: string;
+  readonly loading?: boolean;
   readonly subtitle?: string;
   readonly options: ReadonlyArray<PickerOption<T>>;
   readonly onPick: (value: T) => void;
   readonly onCancel?: () => void;
   readonly initialIndex?: number;
-  readonly filterable?: boolean;
-  readonly color?: string;
+  readonly numbered?: boolean;
+  readonly tone?: Tone;
   readonly height?: number;
 }
 
 export function Picker<T>({
   title,
+  emptyLabel = "No entries.",
+  loading = false,
   subtitle,
   options,
   onPick,
   onCancel,
   initialIndex = 0,
-  filterable = true,
-  color = "cyan",
-  height = 12,
+  numbered = false,
+  tone = "accent",
+  height: preferredHeight = 12,
 }: PickerProps<T>) {
-  const [filter, setFilter] = useState("");
+  const palette = usePalette();
+  const { stdout } = useStdout();
+  const height = Math.max(1, Math.min(preferredHeight, (stdout.rows || 30) - 14));
   const [index, setIndex] = useState(initialIndex);
-  const visible = useMemo(() => {
-    const q = filter.trim().toLowerCase();
-    if (q.length === 0) return options;
-    return options.filter((option) =>
-      `${option.group ?? ""} ${option.label} ${option.hint ?? ""}`.toLowerCase().includes(q),
-    );
-  }, [filter, options]);
-  const selected = Math.min(index, Math.max(0, visible.length - 1));
+  const last = Math.max(0, options.length - 1);
+  const selected = Math.min(index, last);
+  const shortcuts = numbered && options.length <= 9;
+  const move = (offset: number) => setIndex(current =>
+    Math.max(0, Math.min(last, Math.min(current, last) + offset))
+  );
 
   useInput((input, key) => {
+    const wheel = mouseWheel(input);
+    if (wheel) return move(wheel);
     if (key.escape) return onCancel?.();
     if (key.return) {
-      const option = visible[selected];
+      const option = options[selected];
       if (option) onPick(option.value);
       return;
     }
-    if (key.upArrow || (key.ctrl && input === "p")) return setIndex(Math.max(0, selected - 1));
-    if (key.downArrow || (key.ctrl && input === "n")) return setIndex(Math.min(visible.length - 1, selected + 1));
-    if (!filterable) {
-      const digit = Number.parseInt(input, 10);
-      if (!Number.isNaN(digit) && digit >= 1 && digit <= visible.length) onPick(visible[digit - 1]!.value);
-      return;
-    }
-    if (key.backspace || key.delete) {
-      setFilter((f) => f.slice(0, -1));
-      setIndex(0);
-      return;
-    }
-    if (!key.ctrl && !key.meta && input.length > 0) {
-      setFilter((f) => f + input);
-      setIndex(0);
+    if (key.upArrow || (key.ctrl && input === "p")) return move(-1);
+    if (key.downArrow || (key.ctrl && input === "n")) return move(1);
+    if (key.pageUp) return move(-height);
+    if (key.pageDown) return move(height);
+    if (shortcuts && !key.ctrl && !key.meta && /^[1-9]$/.test(input)) {
+      const option = options[Number(input) - 1];
+      if (option) onPick(option.value);
     }
   });
 
-  const start = Math.max(0, Math.min(selected - Math.floor(height / 2), visible.length - height));
-  const window = visible.slice(start, start + height);
+  // Keep the page still as the highlight moves within it.
+  const start = Math.floor(selected / height) * height;
+  const page = options.slice(start, start + height);
   return (
-    <Box flexDirection="column" borderStyle="round" borderColor={color} paddingX={1}>
-      <Text bold color={color}>
+    <Box flexDirection="column" borderStyle="single" borderLeft={false} borderRight={false} borderColor={palette.rule} backgroundColor={palette.surface} paddingX={1}>
+      <Text bold tone={tone}>
         {title}
       </Text>
       {subtitle ? <Text dimColor>{subtitle}</Text> : null}
-      {filterable ? (
-        <Text>
-          <Text dimColor>filter: </Text>
-          {filter}
-          <Text inverse> </Text>
-        </Text>
-      ) : null}
-      {visible.length === 0 ? <Text dimColor>No matches.</Text> : null}
-      {window.map((option, i) => {
-        const absolute = start + i;
-        const active = absolute === selected;
-        const showGroup = option.group !== undefined && (absolute === 0 || visible[absolute - 1]?.group !== option.group);
-        return (
-          <Box key={`${absolute}-${option.label}`} flexDirection="column">
-            {showGroup ? <Text dimColor>{option.group}</Text> : null}
-            <Text color={active ? color : undefined}>
-              {active ? "❯ " : "  "}
-              {!filterable ? `${absolute + 1}. ` : ""}
-              {option.label}
-              {option.hint ? <Text dimColor> {option.hint}</Text> : null}
-            </Text>
-          </Box>
-        );
-      })}
+      <Box height={Math.max(1, Math.min(height, options.length))} flexDirection="column">
+        {options.length === 0 && (loading ? <PulseText>{emptyLabel}</PulseText> : <Text dimColor>{emptyLabel}</Text>)}
+        {page.map((option, i) => {
+          const absolute = start + i;
+          const active = absolute === selected;
+          return (
+            <Box key={absolute} backgroundColor={active ? palette.selection : palette.surface}>
+              <Text wrap="truncate-end" bold={active} tone={active ? tone : "ink"}>
+                {active ? "❯ " : "  "}
+                {shortcuts ? (absolute + 1) + ". " : ""}
+                {option.group && <Text dimColor>{option.group} · </Text>}
+                {option.label}
+                {option.hint && <Text dimColor>  {option.hint}</Text>}
+              </Text>
+            </Box>
+          );
+        })}
+      </Box>
       <Text dimColor>
         ↑↓ move · enter select{onCancel ? " · esc cancel" : ""}
-        {visible.length > height ? ` · ${visible.length} items` : ""}
+        {options.length > height && ` · PgUp/PgDn page · ${selected + 1}/${options.length}`}
       </Text>
     </Box>
   );

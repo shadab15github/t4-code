@@ -16,6 +16,9 @@
  * it the earlier transcript as context in front of the next message, as T3 does when a provider
  * cannot import history.
  */
+import { statSync } from "node:fs";
+import { basename, dirname, resolve } from "node:path";
+import { fileMentions, type CopilotMessage } from "../copilot/conversation.ts";
 import { randomUUID } from "node:crypto";
 
 import type {
@@ -40,8 +43,11 @@ import {
   type RunRecord,
   type RuntimeRequest,
   type SessionData,
+  type SessionFileAsset,
+  type SessionOrigin,
   type TurnItem,
 } from "../store/sessionFile.ts";
+import { attachmentFolder, copyAttachment, ensureAttachmentFolder, saveEmbeddedAttachment, savedAttachmentPath } from "../store/attachments.ts";
 import type { Engine } from "./engine.ts";
 
 type AdapterSession = ProviderAdapter.ProviderAdapterV2SessionRuntime;
@@ -58,6 +64,11 @@ interface Live {
 /** Characters of earlier transcript handed to a provider the session switches to. */
 const HANDOFF_BUDGET = 40_000;
 
+/** The `title` of turn items copied from a Microsoft Copilot chat. */
+export const COPILOT_ITEM_TITLE = "Microsoft Copilot";
+/** Stands in for a model on runs that happened in Copilot; never sent to a provider. */
+export const COPILOT_RUN_MODEL = { instanceId: "copilot", model: "microsoft-copilot" } as unknown as ModelSelection;
+
 const id = (prefix: string) => `${prefix}:${randomUUID()}` as never;
 
 export interface NewSessionInput {
@@ -65,7 +76,12 @@ export interface NewSessionInput {
   readonly model: ModelSelection;
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
+  readonly title?: string;
+  readonly origin?: SessionOrigin;
 }
+
+/** A message from a chat held outside T4 (see `SessionData.origin`). */
+export type ImportedMessage = CopilotMessage;
 
 export class Session {
   private live: Live | undefined;
@@ -77,6 +93,8 @@ export class Session {
   private activeProviderTurnId: string | undefined;
   /** Messages typed while a turn runs on a provider that cannot steer; sent when it ends. */
   private readonly queue: string[] = [];
+  /** Imported messages that arrived during a turn; added when it ends. */
+  private deferredImport: ReadonlyArray<ImportedMessage> | undefined;
   private closed = false;
   /** Bumped on every change, so screens can tell a new state from an old one. */
   version = 0;
@@ -98,7 +116,7 @@ export class Session {
       engine,
       {
         id: newSessionId(),
-        title: "New session",
+        title: input.title ?? "New session",
         cwd: input.cwd,
         createdAt: now,
         updatedAt: now,
@@ -107,8 +125,11 @@ export class Session {
         interactionMode: input.interactionMode,
         runs: [],
         items: [],
+        assets: [],
         requests: [],
         provider: null,
+        origin: input.origin ?? null,
+        unsentContext: null,
       },
       false,
     );
@@ -134,7 +155,23 @@ export class Session {
         ? { ...item, status: "cancelled", completedAt: now, updatedAt: now }
         : item,
     );
-    return new Session(engine, data, true);
+    const session = new Session(engine, data, true);
+    if (data.origin) {
+      const key = (messageId: string | null, name: string) => JSON.stringify([messageId, name.toLowerCase()]);
+      const recorded = new Set(data.assets.map(asset => key(asset.messageId, asset.name)));
+      for (const item of data.items) {
+        if (item.type !== "assistant_message" || !item.id.startsWith("item:copilot:")) continue;
+        const messageId = item.id.slice("item:".length);
+        for (const asset of fileMentions(item.text, data.copilotSources?.[item.id] ?? [])) {
+          const identity = key(messageId, asset.name);
+          if (recorded.has(identity)) continue;
+          data.assets.push({ ...asset, source: "copilot", messageId });
+          recorded.add(identity);
+        }
+      }
+    }
+    for (const asset of data.assets) session.prepareAttachment(asset);
+    return session;
   }
 
   get id() {
@@ -177,8 +214,47 @@ export class Session {
   /* Commands                                                         */
   /* ---------------------------------------------------------------- */
 
+  attach(path: string) {
+    const source = resolve(this.data.cwd, path);
+    const stat = statSync(source);
+    if (!stat.isFile()) throw new Error("Choose a file to attach.");
+    const name = basename(source);
+    const reference = copyAttachment(this.data, source, name);
+    this.data.assets.push({ source: "local", name, reference, sizeBytes: stat.size, messageId: null });
+    this.persisted = true;
+    this.touch(true);
+  }
+
+  private prepareAttachment(asset: SessionFileAsset, embeddedData?: string) {
+    try {
+      const saved = savedAttachmentPath(this.data, asset);
+      if (asset.source === "local" && saved && dirname(saved) !== attachmentFolder(this.data)) {
+        asset.localPath = copyAttachment(this.data, saved, asset.name, true);
+      }
+      if (!saved && asset.source === "copilot") {
+        ensureAttachmentFolder(this.data);
+        asset.localPath = saveEmbeddedAttachment(this.data, asset, embeddedData);
+      }
+      const path = saved ?? savedAttachmentPath(this.data, asset);
+      if (path && asset.sizeBytes === undefined) asset.sizeBytes = statSync(path).size;
+      if (!asset.mediaType) {
+        asset.mediaType = /^data:([^;,]+);/i.exec(embeddedData ?? asset.reference)?.[1];
+      }
+    } catch {
+      // Storage failures should leave the original attachment reference available in the session.
+    }
+  }
+
   /** Sends a message: starts a turn, or steers the running one. */
   async send(text: string): Promise<void> {
+    const pending = this.data.assets.filter(a => a.source === "local" && a.messageId === null);
+    if (pending.length) {
+      if (this.activeRun) throw new Error("Attachments are ready for the next turn after this one finishes.");
+      const messageId = id("message");
+      const references = pending.map(a => a.name + " — " + (a.localPath || a.reference));
+      pending.forEach(a => { a.messageId = messageId; });
+      return this.startRun(text + "\n\nAttached files in the workspace:\n" + references.join("\n"), messageId);
+    }
     if (this.activeRun !== undefined) return this.steer(text);
     await this.startRun(text);
   }
@@ -242,7 +318,18 @@ export class Session {
   /** Takes effect from the next turn; a switch to another provider happens then too. */
   setModel(model: ModelSelection) {
     this.data.model = model;
+    if (this.data.origin) this.data.origin.replyProvider = "local";
     this.touch();
+  }
+
+  get usesLinkedCopilot(): boolean {
+    return this.data.origin !== null && this.data.origin.replyProvider !== "local";
+  }
+
+  useLinkedCopilot() {
+    if (!this.data.origin) return;
+    this.data.origin.replyProvider = "copilot";
+    this.touch(true);
   }
 
   setRuntimeMode(mode: RuntimeMode) {
@@ -261,11 +348,163 @@ export class Session {
     await this.closeLive();
   }
 
+  /**
+   * Adds messages from the chat this session continues (`data.origin`), oldest first, skipping
+   * the ones it already has. Each user message opens a completed run, so the session reads like
+   * one transcript. When a provider already holds a conversation for this session, the new
+   * messages are also kept for it in `unsentContext`. During a turn they wait for it to end.
+   * Returns how many messages were added now.
+   */
+  importMessages(messages: ReadonlyArray<ImportedMessage>): number {
+    if (this.closed) return 0;
+    const origin = this.data.origin;
+    if (origin === null) throw new Error("This session does not continue a chat from elsewhere.");
+    if (this.activeRun !== undefined) {
+      this.deferredImport = messages;
+      return 0;
+    }
+    const known = new Set(origin.messageIds);
+    const assetKey = (asset: SessionFileAsset) => JSON.stringify([asset.messageId, asset.reference || asset.name]);
+    const existingAssets = new Map(this.data.assets.map(asset => [assetKey(asset), asset]));
+    const hasFileReference = (asset: { reference: string }) => asset.reference && !asset.reference.startsWith("ams:");
+    const withFiles = new Set(this.data.assets.filter(hasFileReference).map(asset => asset.messageId));
+    let newAssets = false;
+    let newSources = false;
+    for (const message of messages) {
+      if (message.sources?.length && message.step !== "Web search") {
+        const key = "item:copilot:" + message.id;
+        const sources = this.data.copilotSources ??= {};
+        if (JSON.stringify(sources[key]) !== JSON.stringify(message.sources)) {
+          sources[key] = message.sources;
+          newSources = true;
+        }
+      }
+      for (const { embeddedData, ...asset } of message.assets ?? []) {
+        const messageId = "copilot:" + message.id;
+        if (asset.reference.startsWith("ams:") && withFiles.has(messageId)) continue;
+        const entry: SessionFileAsset = { ...asset, source: "copilot", messageId };
+        const key = assetKey(entry);
+        const existing = existingAssets.get(key);
+        const previous = existing && [existing.localPath, existing.sizeBytes, existing.mediaType];
+        this.prepareAttachment(existing ?? entry, embeddedData);
+        if (!existing) {
+          if (hasFileReference(asset)) {
+            this.data.assets = this.data.assets.filter(saved => {
+              const superseded = saved.messageId === messageId && (saved.reference.startsWith("ams:") ||
+                (!saved.reference && saved.name.toLowerCase() === asset.name.toLowerCase()));
+              if (superseded) existingAssets.delete(assetKey(saved));
+              return !superseded;
+            });
+            withFiles.add(messageId);
+          }
+          this.data.assets.push(entry);
+          existingAssets.set(key, entry);
+        }
+        if (!existing || !previous || previous[0] !== existing.localPath || previous[1] !== existing.sizeBytes ||
+            previous[2] !== existing.mediaType) newAssets = true;
+      }
+    }
+    const imported = new Map(this.data.items.map((item, index) => [String(item.id), index]));
+    const changed: ImportedMessage[] = [];
+    let changedSearches = 0;
+    for (const message of messages) {
+      const index = imported.get("item:copilot:" + message.id);
+      if (index === undefined) continue;
+      const item = this.data.items[index]!;
+      if (message.step === "Web search" && (item.type === "dynamic_tool" || item.type === "web_search")) {
+        const patterns = message.searchQueries?.length ? message.searchQueries : message.text ? [message.text] : [];
+        const results = message.sources?.length ? message.sources : item.type === "web_search" ? item.results : undefined;
+        if (item.type !== "web_search" || JSON.stringify([item.patterns, item.results]) !== JSON.stringify([patterns, results])) {
+          this.data.items[index] = { ...item, type: "web_search", patterns, results };
+          changedSearches++;
+        }
+      } else if ((item.type === "user_message" || item.type === "assistant_message") && message.text && item.text !== message.text) {
+        this.data.items[index] = { ...item, text: message.text };
+        changed.push(message);
+      } else if (item.type === "dynamic_tool" && item.output !== message.text) {
+        this.data.items[index] = { ...item, output: message.text };
+        changed.push(message);
+      }
+    }
+    const fresh = messages.filter((message) => !known.has(message.id));
+    origin.syncedAt = new Date().toISOString();
+    if (fresh.length === 0 && !changed.length) {
+      this.touch(true);
+      return changedSearches || Number(newAssets || newSources);
+    }
+    const runs = new Map(this.data.runs.map(run => [run.id, run]));
+    let run: RunRecord | undefined;
+    for (const message of messages) {
+      const index = imported.get("item:copilot:" + message.id);
+      if (known.has(message.id)) {
+        const runId = index === undefined ? null : this.data.items[index]!.runId;
+        if (runId) run = runs.get(runId);
+        continue;
+      }
+      const iso = Number.isNaN(Date.parse(message.createdAt)) ? new Date().toISOString() : message.createdAt;
+      const at = DateTime.makeUnsafe(iso);
+      if (message.role === "user" || run === undefined) {
+        run = {
+          id: id("run"),
+          ordinal: this.data.runs.length + 1,
+          status: "completed",
+          model: COPILOT_RUN_MODEL,
+          startedAt: iso,
+          completedAt: iso,
+          failure: null,
+        };
+        this.data.runs.push(run);
+      } else {
+        run.completedAt = iso;
+      }
+      const base = {
+        id: `item:copilot:${message.id}`,
+        threadId: this.data.id,
+        runId: run.id,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: this.data.items.length,
+        status: "completed",
+        title: COPILOT_ITEM_TITLE,
+        startedAt: at,
+        completedAt: at,
+        updatedAt: at,
+        messageId: `copilot:${message.id}`,
+        text: message.text,
+      };
+      this.data.items.push(
+        (message.step === "Web search"
+          ? { ...base, type: "web_search", patterns: message.searchQueries?.length ? message.searchQueries : message.text ? [message.text] : [],
+              results: message.sources }
+          : message.step
+          ? { ...base, type: "dynamic_tool", toolName: message.step, input: null, output: message.text }
+          : message.role === "user"
+          ? { ...base, type: "user_message", createdBy: "user", creationSource: "web", inputIntent: "turn_start", attachments: [] }
+          : { ...base, type: "assistant_message", streaming: false }) as unknown as TurnItem,
+      );
+      origin.messageIds.push(message.id);
+    }
+    // A provider conversation that already exists has not seen these.
+    if (this.data.provider !== null) {
+      const transcript = [...fresh, ...changed].map((m) => `${m.role === "user" ? "User" : "Copilot"}: ${m.text}`).join("\n\n");
+      const note =
+        "Since your last reply, the user continued this chat in Microsoft Copilot. Those messages, for context:\n" +
+        `<copilot>\n${transcript}\n</copilot>`;
+      this.data.unsentContext = this.data.unsentContext ? `${this.data.unsentContext}\n\n${note}` : note;
+    }
+    this.persisted = true;
+    this.touch(true);
+    return fresh.length + changed.length + changedSearches;
+  }
+
   /* ---------------------------------------------------------------- */
   /* Turns                                                            */
   /* ---------------------------------------------------------------- */
 
-  private async startRun(text: string) {
+  private async startRun(text: string, messageId = id("message")) {
     const model = this.data.model;
     const now = new Date().toISOString();
     const run: RunRecord = {
@@ -279,18 +518,21 @@ export class Session {
     };
     this.data.runs.push(run);
     if (this.data.runs.length === 1) this.data.title = titleFrom(text);
-    const messageId = id("message");
     this.upsertItem(await this.userMessageItem(run, messageId, text));
     this.persisted = true;
     this.touch(true);
 
+    const unsent = this.data.unsentContext;
     try {
       const live = await this.ensureLive(model);
       const link = this.data.provider!;
       const thread = link.thread!;
       link.turnCount += 1;
-      const context = live.pendingContext;
+      // A new provider conversation gets the whole transcript, which already holds anything
+      // imported since; an existing one gets only what was imported.
+      const context = live.pendingContext !== "" ? live.pendingContext : (unsent ?? "");
       live.pendingContext = "";
+      this.data.unsentContext = null;
       const messageText = context === "" ? text : `${context}\n\nUser message:\n${text}`;
       await this.engine.run(
         live.session.startTurn({
@@ -310,6 +552,8 @@ export class Session {
         }),
       );
     } catch (error) {
+      // The provider never saw the imported messages; keep them for the next turn.
+      if (unsent !== null && this.data.unsentContext === null) this.data.unsentContext = unsent;
       this.finishRun(run, "failed", describeError(error));
     }
   }
@@ -366,6 +610,9 @@ export class Session {
     run.failure = failure;
     this.activeProviderTurnId = undefined;
     this.touch(true);
+    const imported = this.deferredImport;
+    this.deferredImport = undefined;
+    if (imported !== undefined && !this.closed) this.importMessages(imported);
     const next = this.queue.shift();
     if (next !== undefined && !this.closed) void this.startRun(next);
   }
@@ -595,19 +842,20 @@ export class Session {
     const lines: string[] = [];
     for (const item of this.items) {
       if (item.type === "user_message") lines.push(`User: ${item.text}`);
-      else if (item.type === "assistant_message" && item.text.trim() !== "") lines.push(`Assistant: ${item.text}`);
+      else if (item.type === "assistant_message" && item.text.trim() !== "") {
+        lines.push(`${item.title === COPILOT_ITEM_TITLE ? "Copilot" : "Assistant"}: ${item.text}`);
+      }
     }
     // The newest message is the one being sent now; it is not history.
     lines.pop();
     if (lines.length === 0) return "";
     let transcript = lines.join("\n\n");
     if (transcript.length > HANDOFF_BUDGET) transcript = `…${transcript.slice(-HANDOFF_BUDGET)}`;
-    return (
-      "This conversation started with another model. Here is the transcript so far, for context. " +
-      "Continue from it.\n\n<transcript>\n" +
-      transcript +
-      "\n</transcript>"
-    );
+    const start =
+      this.data.origin?.kind === "copilot"
+        ? "This conversation started in Microsoft Copilot (its replies are marked Copilot) and continues here with you."
+        : "This conversation started with another model.";
+    return `${start} Here is the transcript so far, for context. Continue from it.\n\n<transcript>\n${transcript}\n</transcript>`;
   }
 
   /** Records a change, tells listeners, and schedules a save. `now` saves at once. */

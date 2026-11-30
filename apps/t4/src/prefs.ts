@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 export interface Prefs {
+  theme?: "light" | "dark";
   model?: string;
   runtimeMode?: string;
 }

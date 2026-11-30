@@ -1,5 +1,6 @@
 /** Answers an agent's questions (T3 Code's "user input request") one at a time. */
-import { Box, Text } from "ink";
+import { Box, } from "ink";
+import { Text } from "./theme.tsx";
 import React, { useState } from "react";
 
 import type { TurnItem } from "../store/sessionFile.ts";
@@ -37,7 +38,7 @@ export function QuestionFlow({
   if (question.options.length === 0 || typing) {
     return (
       <Box flexDirection="column">
-        <Text color="yellow" bold>
+        <Text tone="warning" bold>
           ? {question.header}
           {progress}
         </Text>
@@ -56,8 +57,8 @@ export function QuestionFlow({
       title={`? ${question.header}${progress}`}
       subtitle={question.question}
       options={options}
-      filterable={false}
-      color="yellow"
+      numbered
+      tone="warning"
       onPick={(value) => {
         if (value === CUSTOM) setTyping(true);
         else record(question.multiSelect ? [value] : value);

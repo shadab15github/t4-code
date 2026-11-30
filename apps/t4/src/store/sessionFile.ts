@@ -13,6 +13,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { CopilotSource } from "../copilot/conversation.ts";
 
 import {
   ModelSelection,
@@ -53,7 +54,30 @@ export interface ProviderLink {
   turnCount: number;
 }
 
+/** A chat that began outside T4 and is kept in step with it: today, a Microsoft Copilot chat. */
+export interface SessionOrigin {
+  readonly kind: "copilot";
+  /** Copilot's conversation id. */
+  readonly chatId: string;
+  /** Copilot messages already in `items`, so a sync adds only new ones. */
+  messageIds: string[];
+  syncedAt: string;
+  replyProvider?: "copilot" | "local";
+}
+
+export interface SessionFileAsset {
+  readonly name: string;
+  readonly source: "local" | "copilot";
+  readonly reference: string;
+  localPath?: string;
+  mediaType?: string;
+  sizeBytes?: number;
+  messageId: string | null;
+}
+
 export interface SessionData {
+  assets: SessionFileAsset[];
+  copilotSources?: Record<string, CopilotSource[]>;
   readonly id: string;
   title: string;
   readonly cwd: string;
@@ -67,6 +91,12 @@ export interface SessionData {
   items: TurnItem[];
   requests: RuntimeRequest[];
   provider: ProviderLink | null;
+  origin: SessionOrigin | null;
+  /**
+   * Messages the provider's own conversation has not seen (added from the origin after its last
+   * turn). Sent in front of the next message, then cleared.
+   */
+  unsentContext: string | null;
 }
 
 /** What `t4 sessions` and the resume picker show, read without decoding every item. */
@@ -77,6 +107,7 @@ export interface SessionSummary {
   readonly model: ModelSelection;
   readonly runCount: number;
   readonly path: string;
+  readonly origin: { readonly kind: string; readonly chatId: string } | null;
 }
 
 export const t4Dir = (cwd: string) => join(cwd, ".t4");
@@ -140,6 +171,8 @@ export function encodeSession(data: SessionData): unknown {
     runtimeMode: data.runtimeMode,
     interactionMode: data.interactionMode,
     runs: data.runs,
+    assets: data.assets,
+    copilotSources: data.copilotSources,
     items: data.items.map((item) => encodeItem(item)),
     requests: data.requests.map((request) => encodeRequest(request)),
     provider:
@@ -151,7 +184,31 @@ export function encodeSession(data: SessionData): unknown {
             session: data.provider.session === null ? null : encodeProviderSession(data.provider.session),
             thread: data.provider.thread === null ? null : encodeThread(data.provider.thread),
           },
+    origin: data.origin,
+    unsentContext: data.unsentContext,
   };
+}
+
+function decodeOrigin(value: unknown): SessionOrigin | null {
+  const origin = value as Record<string, unknown> | null | undefined;
+  if (origin?.kind !== "copilot" || typeof origin.chatId !== "string") return null;
+  return {
+    kind: "copilot",
+    chatId: origin.chatId,
+    messageIds: Array.isArray(origin.messageIds) ? origin.messageIds.map(String) : [],
+    syncedAt: String(origin.syncedAt ?? ""),
+    replyProvider: origin.replyProvider === "local" ? "local" : "copilot",
+  };
+}
+
+function decodeCopilotSources(raw: unknown): Record<string, CopilotSource[]> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+  return Object.fromEntries(Object.entries(raw).flatMap(([id, sources]) =>
+    Array.isArray(sources) ? [[id, sources.filter(source => source && typeof source.url === "string")
+      .map(source => ({ url: source.url, title: typeof source.title === "string" ? source.title : undefined,
+        snippet: typeof source.snippet === "string" ? source.snippet : undefined,
+        citationIds: Array.isArray(source.citationIds) ? source.citationIds.filter((id: unknown) => typeof id === "string") : undefined }))]] : [],
+  ));
 }
 
 export function decodeSession(raw: unknown, path: string): SessionData {
@@ -171,6 +228,8 @@ export function decodeSession(raw: unknown, path: string): SessionData {
     runtimeMode: decodeRuntimeMode(value.runtimeMode),
     interactionMode: decodeInteractionMode(value.interactionMode ?? "default"),
     runs: Array.isArray(value.runs) ? (value.runs as RunRecord[]) : [],
+    assets: Array.isArray(value.assets) ? value.assets.filter((a: any) => a && typeof a.name === "string" && typeof a.reference === "string" && (a.source === "local" || a.source === "copilot")) : [],
+    copilotSources: decodeCopilotSources(value.copilotSources),
     items: decodeEach(value.items, decodeItem),
     requests: decodeEach(value.requests, decodeRequest),
     provider:
@@ -182,6 +241,8 @@ export function decodeSession(raw: unknown, path: string): SessionData {
             session: orNull(provider.session, decodeProviderSession),
             thread: orNull(provider.thread, decodeThread),
           },
+    origin: decodeOrigin(value.origin),
+    unsentContext: typeof value.unsentContext === "string" && value.unsentContext !== "" ? value.unsentContext : null,
   };
 }
 
@@ -229,12 +290,18 @@ export function listSessions(cwd: string): SessionSummary[] {
         model: value.model,
         runCount: Array.isArray(value.runs) ? value.runs.length : 0,
         path,
+        origin: decodeOrigin(value.origin),
       });
     } catch {
       // Unreadable files are not sessions; leave them alone.
     }
   }
   return summaries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+/** The session in `cwd` that continues Copilot chat `chatId`, if there is one. */
+export function findCopilotSession(cwd: string, chatId: string): SessionSummary | undefined {
+  return listSessions(cwd).find((s) => s.origin?.kind === "copilot" && s.origin.chatId === chatId);
 }
 
 /** A session by id, id prefix, or the newest when `query` is undefined. */

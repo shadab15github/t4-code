@@ -23,9 +23,12 @@
     "@t3tools/provider-opencode": "workspace:*",
     "@t3tools/server-providers": "workspace:*",
     "@t3tools/shared": "workspace:*",
+    "diff": "8.0.3",
     "effect": "catalog:",
     "ink": "catalog:",
-    "react": "catalog:"
+    "lowlight": "3.3.0",
+    "react": "catalog:",
+    "string-width": "8.3.0"
   },
   "devDependencies": {
     "@types/node": "catalog:",

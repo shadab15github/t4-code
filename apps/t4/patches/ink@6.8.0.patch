@@ -1,0 +1,89 @@
+diff --git a/build/log-update.js b/build/log-update.js
+--- a/build/log-update.js
++++ b/build/log-update.js
+@@ -125,6 +125,30 @@ const createIncremental = (stream, { showCursor = false } = {}) => {
+         const nextLines = str.split('\n');
+         const visibleCount = visibleLineCount(nextLines, str);
+         const previousVisible = visibleLineCount(previousLines, previousOutput);
++        // A full terminal frame has a fixed origin and no trailing newline.
++        // Address changed rows directly, including the bottom-right cell.
++        if (stream.isTTY && visibleCount === stream.rows && !str.endsWith('\n')) {
++            const buffer = [];
++            for (let row = 0; row < visibleCount; row++) {
++                if (nextLines[row] !== previousLines[row]) {
++                    buffer.push(ansiEscapes.cursorTo(0, row), ansiEscapes.eraseEndLine, nextLines[row]);
++                }
++            }
++            if (cursorPosition) {
++                buffer.push(ansiEscapes.cursorTo(cursorPosition.x, cursorPosition.y));
++                if (!cursorWasShown)
++                    buffer.push('\u001B[?25h');
++            } else if (cursorWasShown) {
++                buffer.push(hideCursorEscape);
++            }
++            if (buffer.length > 0)
++                stream.write(buffer.join(''));
++            previousCursorPosition = cursorPosition;
++            cursorWasShown = cursorPosition !== undefined;
++            previousOutput = str;
++            previousLines = nextLines;
++            return true;
++        }
+         if (str === previousOutput && cursorChanged) {
+             stream.write(buildCursorOnlySequence({
+                 cursorWasShown,
+@@ -161,7 +185,10 @@ const createIncremental = (stream, { showCursor = false } = {}) => {
+             buffer.push(ansiEscapes.eraseLines(previousVisible - visibleCount + extraSlot), ansiEscapes.cursorUp(visibleCount));
+         }
+         else {
+-            buffer.push(ansiEscapes.cursorUp(previousVisible - 1));
++            // A trailing newline leaves the cursor one row past the visible frame.
++            const distance = previousLines.length - 1;
++            if (distance > 0)
++                buffer.push(ansiEscapes.cursorUp(distance));
+         }
+         for (let i = 0; i < visibleCount; i++) {
+             const isLastLine = i === visibleCount - 1;
+diff --git a/build/ink.js b/build/ink.js
+--- a/build/ink.js
++++ b/build/ink.js
+@@ -319,7 +319,8 @@ export default class Ink {
+         // Only apply when writing to a real TTY — piped output always gets trailing newlines.
+         const isFullscreen = this.options.stdout.isTTY && outputHeight >= this.options.stdout.rows;
+         const outputToRender = isFullscreen ? output : output + '\n';
+-        if (this.lastOutputHeight >= this.options.stdout.rows) {
++        const fixedFrame = this.options.incrementalRendering && outputHeight === this.options.stdout.rows && !hasStaticOutput;
++        if (!fixedFrame && this.lastOutputHeight >= this.options.stdout.rows) {
+             const sync = shouldSynchronize(this.options.stdout);
+             if (sync) {
+                 this.options.stdout.write(bsu);
+diff --git a/build/output.js b/build/output.js
+--- a/build/output.js
++++ b/build/output.js
+@@ -86,7 +86,15 @@ export default class Output {
+         const clips = [];
+         for (const operation of this.operations) {
+             if (operation.type === 'clip') {
+-                clips.push(operation.clip);
++                const parent = clips.at(-1);
++                const clip = operation.clip;
++                // A bounded child must also stay within its containing viewport.
++                clips.push({
++                    x1: Math.max(parent?.x1 ?? 0, clip.x1 ?? 0),
++                    x2: Math.min(parent?.x2 ?? this.width, clip.x2 ?? this.width),
++                    y1: Math.max(parent?.y1 ?? 0, clip.y1 ?? 0),
++                    y2: Math.min(parent?.y2 ?? this.height, clip.y2 ?? this.height),
++                });
+             }
+             if (operation.type === 'unclip') {
+                 clips.pop();
+@@ -97,6 +105,9 @@ export default class Output {
+                 let lines = text.split('\n');
+                 const clip = clips.at(-1);
+                 if (clip) {
++                    if (clip.x1 >= clip.x2 || clip.y1 >= clip.y2) {
++                        continue;
++                    }
+                     const clipHorizontally = typeof clip?.x1 === 'number' && typeof clip?.x2 === 'number';
+                     const clipVertically = typeof clip?.y1 === 'number' && typeof clip?.y2 === 'number';
+                     // If text is positioned outside of clipping area altogether,

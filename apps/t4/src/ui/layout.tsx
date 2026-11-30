@@ -6,10 +6,22 @@
  * redraw miscounts lines, and stray copies stay on screen. Giving every indented block an
  * exact width avoids that.
  */
-import { Box, Text, useStdout } from "ink";
+import { Box, useStdout, type DOMElement } from "ink";
+import { Text, type Tone } from "./theme.tsx";
 import React, { createContext, useContext } from "react";
 
 const WidthContext = createContext<number | undefined>(undefined);
+
+export function containsPoint(element: DOMElement, point: { x: number; y: number }, hitWidth = Infinity): boolean {
+  const box = element.yogaNode?.getComputedLayout();
+  if (!box) return false;
+  let { left, top } = box;
+  for (let parent = element.parentNode; parent; parent = parent.parentNode) {
+    left += parent.yogaNode?.getComputedLeft() ?? 0;
+    top += parent.yogaNode?.getComputedTop() ?? 0;
+  }
+  return point.x >= left && point.x < left + Math.min(box.width, hitWidth) && point.y >= top && point.y < top + box.height;
+}
 
 /** Columns available to the current block. */
 export function useWidth(): number {
@@ -26,12 +38,12 @@ export function WithWidth({ width, children }: { width: number; children: React.
 /** `prefix` in a fixed column, `children` in exactly the remaining width. */
 export function Gutter({
   prefix,
-  color,
+  tone,
   dim,
   children,
 }: {
   prefix: string;
-  color?: string | undefined;
+  tone?: Tone;
   dim?: boolean;
   children: React.ReactNode;
 }) {
@@ -41,7 +53,7 @@ export function Gutter({
   return (
     <Box width={width}>
       <Box width={prefixWidth} flexShrink={0}>
-        <Text color={color} dimColor={dim}>
+        <Text tone={tone} dimColor={dim}>
           {prefix}
         </Text>
       </Box>

@@ -4,28 +4,36 @@ A coding agent in your terminal that works with every provider: Codex, Claude, C
 Grok, Antigravity, Kiro, Pi, Muse Code, fx and ACP agents. Chats are saved as JSON files in the
 folder you open it in.
 
-```
-╭──────────────────────────────────────────────────────────────╮
-│ ✻ T4 Code v1.0.0                                             │
-│ folder /home/me/code/my-app                                  │
-│ model Claude · Claude Sonnet 5.5 · 37 models from 4 providers│
-│ chats are saved in .t4/sessions · /help for commands         │
-╰──────────────────────────────────────────────────────────────╯
+Start `t4` to open a full-width conversation. The header shows the active model and folder,
+and the composer stays at the bottom while you scroll with the mouse wheel or **PgUp/PgDn**.
+Use **Ctrl+Home** for the beginning or **Ctrl+End** to follow new messages again.
+Your messages have an amber background in both themes.
 
-> add a --verbose flag to the build script
+Long steps show three lines. Press **Ctrl+O** in Chat or Activity to toggle all step output
+between full details and three-line previews.
 
-⏺ Bash(grep -n "argv" scripts/build.ts)
-  12:  const args = process.argv.slice(2);
+Type **/** in the composer to browse commands. Type the first letters of a command, move
+with **↑/↓**, then press **Enter** to select or **Tab** to complete. For commands that need
+an argument, enter it at the prompt. **Esc** closes the menu. Use `t4 /` to launch directly
+into the command menu.
 
-⏺ Edit(scripts/build.ts +6 -1)
+In a chat, session, or model picker, use **↑/↓** to highlight an entry or **PgUp/PgDn** to move
+one page. Press **Enter** to open the highlighted entry or **Esc** to return to the composer.
 
-● Added `--verbose`. It prints each step's duration.
+In the composer, use **Shift+←/→** to select text or **Ctrl+A** to select the whole draft.
+Use **Ctrl+C** to copy the selection and **Ctrl+V** to paste. To copy text from the transcript,
+run `/select`, drag over the text, and use your terminal’s Copy shortcut (**Ctrl+Shift+C** in
+Windows Terminal). Press **Esc** to return to normal mouse controls.
 
-╭──────────────────────────────────────────────────────────────╮
-│ > Reply…  (/help for commands)                               │
-╰──────────────────────────────────────────────────────────────╯
- Claude · Claude Sonnet 5.5 · full-access (shift+tab)   my-app
-```
+| Section | What you can do |
+|---|---|
+| `/chat` | Read the conversation, submit messages, and answer permission requests |
+| `/activity` | Inspect tool calls, results, nested items and provider-reported progress |
+| `/files` | Inspect session attachments and add a local file with `/attach <path>` |
+| `/readme [number]` | Read the current folder’s README.md, with Ctrl+N/P to move between headings |
+| `/sync` | See the linked Copilot chat’s last refresh |
+
+Use `/theme` to choose a light or dark amber palette. T4 remembers the theme across launches.
 
 T4 runs the agents itself. It needs no T3 Code app or server, and nothing it does shows up in
 T3 Code.
@@ -69,17 +77,27 @@ t4 -p "summarise README.md"     # print mode: one turn, answer on stdout
 git diff | t4 -p --json         # prompt from stdin, JSON result
 t4 models                       # every provider and model, and which are ready
 t4 sessions                     # the sessions saved in this folder
+t4 copilot                      # your Microsoft Copilot chats (Windows)
+t4 copilot 3 "now write it"     # continue Copilot chat 3 here (number, id, or title words)
 ```
 
 Inside the screen:
 
 | Command | What it does |
 |---|---|
+| `/theme [light\|dark]` | Choose the color theme |
+| `/effort [level]` | Choose a reasoning effort offered by the active model for this session |
+| `/readme [heading number]`, `/activity`, `/files`, `/chat`, `/sync` | Open a workspace section |
+| `/attach <path>` | Save a local file for the next T4 provider turn |
+| `/select` | Toggle terminal text selection |
+| `Ctrl+R` or `/refresh` | Pull the latest messages, sources, and available attachments from the linked Copilot chat |
+| `/sendcopilot <message>` | Post text to the linked Copilot chat using its composer |
 | `/model [name]` | Pick any model from any ready provider |
 | `/mode [mode]` | `approval-required`, `auto-accept-edits`, `auto`, `full-access` |
 | `/plan` | Toggle plan mode |
 | `/new`, `/clear` | Start a new session |
 | `/sessions`, `/resume` | Resume another session from this folder |
+| `/copilot [chat]` | Continue a Microsoft Copilot chat here (see below) |
 | `/stop` | Stop the running turn (or press Esc) |
 | `/providers` | Check every provider again and say why any is not ready |
 | `/status` | Folder, session file, model, mode |
@@ -92,6 +110,40 @@ cycles the permission mode, Esc interrupts.
 You can change model in the middle of a session, even to another provider. The new provider
 starts its own conversation and gets the session's transcript as context with your next message.
 
+## Continue a Microsoft Copilot chat
+
+On Windows, with the Microsoft Copilot app installed, T4 can pick up any chat you had in Copilot:
+
+```sh
+t4 copilot              # list your Copilot chats, numbered
+t4 copilot 2            # continue chat 2 in this folder
+```
+
+or `/copilot` inside T4 to pick one from a list. The chat is saved in this folder and replies go
+to Microsoft Copilot by default. Use `/model` to select a T4 model for this session or return to
+Microsoft Copilot. Use `/sessions`, `-c`, or `-r` to reopen the saved transcript.
+
+Press **Ctrl+R** to pull new items. `/sendcopilot <message>` sends text to the linked Copilot
+chat even if a T4 model is selected. The next refresh imports the message and reply.
+
+How it works: Copilot keeps chats in Microsoft's cloud, with no public API for personal
+accounts. T4 starts its own hidden copy of the Copilot app with a separate profile
+(`~/.t4/copilot/profile`), which Windows signs in with the same Microsoft account, and reads your
+chats from it over a private DevTools pipe. No network port is opened, and T4 never sees your
+account's tokens. Your own Copilot window is not touched. The hidden copy closes when T4 exits.
+If it ever asks you to sign in, run `t4 copilot login` once.
+
+This reads Copilot's own pages, which Microsoft can change at any time. If `t4 copilot` stops
+finding chats after a Copilot update, that is why. T4 saves reported progress, supported file descriptors and image references from the chat response.
+T4 copies local uploads and available Copilot downloads into `.t4/sessions/assets/<session-id>/`.
+File mentions appear inline and matched web citations show a clickable source badge. Click a
+saved attachment in Chat or Files to reveal it on disk. **Ctrl+click** opens its folder in
+terminals that handle folder links. Click a saved session ID in the header to reveal the session
+file. The Files view also has an
+**Open attachment folder** link. Copilot attachments with a cloud URL and no local copy open in
+your browser. Local files added with `/attach` are available to the provider on your next turn.
+`T4_COPILOT_EXE` points T4 at another `copilotapp.exe`.
+
 ## Where things are saved
 
 | Path | What |
@@ -102,6 +154,7 @@ starts its own conversation and gets the session's transcript as context with yo
 | `~/.t4/prefs.json` | The last model and permission mode you picked |
 | `~/.t4/logs/` | T4 and provider logs |
 | `~/.t4/userdata/` | Provider secrets and caches |
+| `~/.t4/copilot/profile/` | T4's own Copilot app profile, used to read your Copilot chats |
 
 Set `T4_HOME` or `--home` to move `~/.t4`.
 
@@ -128,7 +181,10 @@ A session file holds everything about one chat:
 
 `items` are T3 Code's turn items (messages, reasoning, commands, file changes, plans, to-dos,
 searches, sub-agents), in the order they happened. `provider` is what the provider needs to
-reopen its own conversation, so `t4 -c` continues where you left off. The file is rewritten
+reopen its own conversation, so `t4 -c` continues where you left off. A session that continues a
+Copilot chat also has `"origin": { "kind": "copilot", "chatId": "…", "messageIds": […] }`, the
+Copilot messages it already holds, and `unsentContext`, Copilot messages the provider has not
+seen yet. The file is rewritten
 safely (temporary file, then rename) as the chat streams.
 
 ## Provider settings
@@ -158,8 +214,7 @@ provider layer and puts its own engine, storage and screen around it.
    creates or resumes the native conversation, starts turns, steers and interrupts them, answers
    approvals, and applies the provider's events to the session in memory.
 3. **Storage.** `src/store/sessionFile.ts` writes each session to `.t4/sessions/<id>.json`.
-4. **Screen.** `src/ui/` is an Ink (React for terminals) app. Finished items print once into normal
-   scrollback; only the streaming reply, spinner, prompt box and footer redraw.
+4. **Screen.** `src/ui/` is an Ink (React for terminals) app. The transcript and README scroll inside a bounded viewport, with the composer and keyboard hints anchored below it.
 
 | File | Job |
 |---|---|
@@ -175,11 +230,14 @@ provider layer and puts its own engine, storage and screen around it.
 | `src/ui/items.tsx` | How each turn item looks |
 | `src/ui/markdown.tsx`, `layout.tsx` | Terminal Markdown and exact line widths |
 | `src/ui/Input.tsx`, `Picker.tsx`, `QuestionFlow.tsx` | Prompt box, lists, agent questions |
+| `src/copilot/bridge.ts`, `cdp.ts` | T4's hidden Copilot app and the DevTools pipe that drives it |
+| `src/copilot/conversation.ts` | Copilot's chat format |
+| `src/copilot/link.ts` | Copilot chats into T4 sessions, and catching them up later |
 | `src/experiments/` | Small scripts that exercise the engine without the screen |
 
 ## Not in v1
 
-Image and file attachments, `@file` mentions, diffs and checkpoint restore, git worktrees,
+`@file` mentions, diffs and checkpoint restore, git worktrees,
 generated session titles (the first line of your first message is used), signing in to providers
 from inside T4 (use each provider's CLI), answering several choices in one question, and a view
 into sub-agent work.

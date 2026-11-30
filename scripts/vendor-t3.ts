@@ -297,6 +297,7 @@ function writeWorkspace() {
     }
     overrides.set(name, version);
   }
+  patches.unshift(["ink@6.8.0", "apps/t4/patches/ink@6.8.0.patch"]);
   const quote = (value: string) => (/^[\w.][\w.@/-]*$/.test(value) ? value : JSON.stringify(value));
   writeFileSync(
     join(t4Root, "pnpm-workspace.yaml"),
